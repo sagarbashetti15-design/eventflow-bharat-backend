@@ -103,6 +103,136 @@ app.post("/book", async (req, res) => {
   res.json({ success: true });
 });
 
+
+/* ---------- COMMUNITY HELP (Public Utility Project) ---------- */
+async function ensureCommunityTables() {
+  await db.query(`
+    CREATE TABLE IF NOT EXISTS community_requests (
+      id SERIAL PRIMARY KEY,
+      title VARCHAR(140) NOT NULL,
+      description TEXT NOT NULL,
+      city VARCHAR(100) NOT NULL,
+      contact_email VARCHAR(180) NOT NULL,
+      help_type VARCHAR(50) NOT NULL,
+      status VARCHAR(20) NOT NULL DEFAULT 'open',
+      created_at TIMESTAMP NOT NULL DEFAULT NOW()
+    )
+  `);
+
+  await db.query(`
+    CREATE TABLE IF NOT EXISTS community_volunteers (
+      id SERIAL PRIMARY KEY,
+      request_id INT REFERENCES community_requests(id) ON DELETE CASCADE,
+      volunteer_name VARCHAR(120) NOT NULL,
+      volunteer_email VARCHAR(180) NOT NULL,
+      message TEXT,
+      created_at TIMESTAMP NOT NULL DEFAULT NOW()
+    )
+  `);
+}
+
+ensureCommunityTables().catch((err) => {
+  console.error('Failed to prepare community tables:', err.message);
+});
+
+app.get('/community/requests', async (req, res) => {
+  const { city, help_type, status } = req.query;
+  const conditions = [];
+  const values = [];
+
+  if (city) {
+    values.push(city);
+    conditions.push(`city=$${values.length}`);
+  }
+
+  if (help_type) {
+    values.push(help_type);
+    conditions.push(`help_type=$${values.length}`);
+  }
+
+  if (status) {
+    values.push(status);
+    conditions.push(`status=$${values.length}`);
+  }
+
+  const whereClause = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
+
+  const { rows } = await db.query(
+    `SELECT * FROM community_requests ${whereClause} ORDER BY created_at DESC`,
+    values
+  );
+
+  res.json(rows);
+});
+
+app.post('/community/requests', async (req, res) => {
+  const { title, description, city, contact_email, help_type } = req.body;
+
+  if (!title || !description || !city || !contact_email || !help_type) {
+    return res.status(400).json({
+      error: 'title, description, city, contact_email and help_type are required'
+    });
+  }
+
+  const { rows } = await db.query(
+    `INSERT INTO community_requests
+    (title,description,city,contact_email,help_type)
+    VALUES ($1,$2,$3,$4,$5)
+    RETURNING *`,
+    [title, description, city, contact_email, help_type]
+  );
+
+  res.status(201).json(rows[0]);
+});
+
+app.get('/community/requests/:id', async (req, res) => {
+  const { rows } = await db.query(
+    `SELECT r.*, COALESCE(COUNT(v.id), 0)::int AS volunteers_count
+     FROM community_requests r
+     LEFT JOIN community_volunteers v ON v.request_id = r.id
+     WHERE r.id=$1
+     GROUP BY r.id`,
+    [req.params.id]
+  );
+
+  if (!rows[0]) return res.status(404).json({ error: 'Request not found' });
+  res.json(rows[0]);
+});
+
+app.post('/community/requests/:id/volunteer', async (req, res) => {
+  const { volunteer_name, volunteer_email, message } = req.body;
+
+  if (!volunteer_name || !volunteer_email) {
+    return res.status(400).json({
+      error: 'volunteer_name and volunteer_email are required'
+    });
+  }
+
+  const { rows: requestRows } = await db.query(
+    'SELECT * FROM community_requests WHERE id=$1',
+    [req.params.id]
+  );
+
+  if (!requestRows[0]) return res.status(404).json({ error: 'Request not found' });
+
+  const { rows } = await db.query(
+    `INSERT INTO community_volunteers
+    (request_id,volunteer_name,volunteer_email,message)
+    VALUES ($1,$2,$3,$4)
+    RETURNING *`,
+    [req.params.id, volunteer_name, volunteer_email, message || null]
+  );
+
+  await mailer.sendMail({
+    to: requestRows[0].contact_email,
+    subject: `New volunteer for ${requestRows[0].title}`,
+    text: `${volunteer_name} (${volunteer_email}) volunteered to help.
+Message: ${message || 'No message provided.'}`
+  });
+
+  res.status(201).json(rows[0]);
+});
+
 /* ---------- HISTORY ---------- */
 app.get("/bookings/:email", async (req, res) => {
   const { rows } = await db.query(
